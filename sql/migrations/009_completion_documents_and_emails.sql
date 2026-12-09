@@ -8,7 +8,7 @@
 IF EXISTS (
   SELECT 1 FROM sys.check_constraints
   WHERE name = N'CK_ContractDocuments_Kind'
-    AND object_id = OBJECT_ID(N'eSign.ContractDocuments')
+    AND parent_object_id = OBJECT_ID(N'eSign.ContractDocuments')
     AND definition NOT LIKE N'%audit%'
 )
   ALTER TABLE eSign.ContractDocuments DROP CONSTRAINT CK_ContractDocuments_Kind;
@@ -16,7 +16,7 @@ GO
 IF NOT EXISTS (
   SELECT 1 FROM sys.check_constraints
   WHERE name = N'CK_ContractDocuments_Kind'
-    AND object_id = OBJECT_ID(N'eSign.ContractDocuments')
+    AND parent_object_id = OBJECT_ID(N'eSign.ContractDocuments')
 )
   ALTER TABLE eSign.ContractDocuments
     ADD CONSTRAINT CK_ContractDocuments_Kind CHECK (Kind IN (N'original', N'signed', N'audit'));
