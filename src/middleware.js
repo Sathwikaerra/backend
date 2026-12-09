@@ -3,18 +3,27 @@ import jwt from 'jsonwebtoken'
 import { config } from './config.js'
 import { query, t } from './db.js'
 import { HttpError } from './utils.js'
+import { membershipRole } from './organisations.js'
 
-// Requires "Authorization: Bearer <token>" and exposes req.user = { id, organisationId }.
-export function requireAuth(req, _res, next) {
+// Requires "Authorization: Bearer <token>" and exposes req.user = { id, organisationId, role }.
+// The membership is checked on every request, so someone removed from an organisation loses access at once.
+export async function requireAuth(req, _res, next) {
   const header = req.get('authorization') || ''
   const token = header.startsWith('Bearer ') ? header.slice(7) : null
   if (!token) return next(new HttpError(401, 'Please sign in'))
+  let payload
   try {
-    const payload = jwt.verify(token, config.jwt.secret)
-    req.user = { id: payload.sub, organisationId: payload.org }
-    next()
+    payload = jwt.verify(token, config.jwt.secret)
   } catch {
-    next(new HttpError(401, 'Your session has expired. Please sign in again.'))
+    return next(new HttpError(401, 'Your session has expired. Please sign in again.'))
+  }
+  try {
+    const role = await membershipRole(payload.sub, payload.org)
+    if (!role) return next(new HttpError(401, 'You no longer have access to this organisation. Please sign in again.'))
+    req.user = { id: payload.sub, organisationId: payload.org, role }
+    next()
+  } catch (err) {
+    next(err)
   }
 }
 

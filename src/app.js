@@ -14,6 +14,8 @@ import translateRoutes from './routes/translate.js'
 import developerRoutes from './routes/developer.js'
 import v1Routes from './routes/v1.js'
 import webhookReceiverRoutes from './routes/webhookReceiver.js'
+import organisationRoutes from './routes/organisation.js'
+import inviteRoutes from './routes/invites.js'
 
 export function createApp() {
   const app = express()
@@ -42,6 +44,8 @@ export function createApp() {
   app.use('/api/contracts', requireAuth, contractRoutes)
   app.use('/api/translate', requireAuth, translateRoutes)
   app.use('/api/developer', requireAuth, developerRoutes)
+  app.use('/api/organisation', requireAuth, organisationRoutes)
+  app.use('/api/invites', inviteRoutes)
   // Other systems call this with an API key instead of a login
   app.use('/api/v1', requireApiKey, v1Routes)
   // Signers open their emailed link without an account

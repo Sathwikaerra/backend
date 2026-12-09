@@ -1,11 +1,11 @@
 ﻿import crypto from 'node:crypto'
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
-import jwt from 'jsonwebtoken'
 import { config } from '../config.js'
 import { query, text, transaction, t } from '../db.js'
 import { sendOtpEmail } from '../mailer.js'
 import { requireAuth } from '../middleware.js'
+import { buildSession, checkPassword, cleanOrganisationName, createOrganisation, describeUser } from '../organisations.js'
 import { EMAIL_RE, HttpError, badRequest, handle, newId, parseJson, requireString } from '../utils.js'
 
 /*
@@ -17,17 +17,7 @@ import { EMAIL_RE, HttpError, badRequest, handle, newId, parseJson, requireStrin
 const router = Router()
 const { otp } = config
 
-const USER_SELECT = `
-  SELECT u.Id, u.Name, u.Email, u.Role, u.PasswordHash, u.IsActive, o.Id AS OrgId, o.Name AS OrgName
-  FROM ${t.Users} u JOIN ${t.Organisations} o ON o.Id = u.OrganisationId`
-
-const toUser = (row) => ({
-  id: row.Id,
-  name: row.Name,
-  email: row.Email,
-  role: row.Role,
-  organisation: { id: row.OrgId, name: row.OrgName },
-})
+const USER_SELECT = `SELECT u.Id, u.Name, u.Email, u.PasswordHash, u.IsActive FROM ${t.Users} u`
 
 function readEmail(value) {
   const email = requireString(value, 'Email', { max: 320 }).toLowerCase()
@@ -99,11 +89,6 @@ async function startChallenge({ email, purpose, userId = null, payload = null, n
   return challengeResponse(id, email)
 }
 
-function issueSession(row) {
-  const token = jwt.sign({ sub: row.Id, org: row.OrgId }, config.jwt.secret, { expiresIn: config.jwt.expiresIn })
-  return { token, user: toUser(row) }
-}
-
 // POST /api/auth/signup  { name, email, password, organisationName? }  ->  challenge
 router.post(
   '/signup',
@@ -111,9 +96,7 @@ router.post(
     const name = requireString(req.body.name, 'Name')
     const email = readEmail(req.body.email)
     const password = req.body.password
-    if (typeof password !== 'string' || password.length < 8) throw badRequest('Password must be at least 8 characters')
-    if (password.length > 128) throw badRequest('Password must be at most 128 characters')
-    if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) throw badRequest('Password must contain letters and numbers')
+    checkPassword(password)
     const organisationName = (req.body.organisationName?.trim() || `${name}'s Organisation`).slice(0, 200)
 
     const [existing] = await query(`SELECT 1 AS found FROM ${t.Users} WHERE Email = @email`, { email })
@@ -186,13 +169,13 @@ router.post(
            VALUES (@userId, @orgId, @name, @email, @passwordHash, N'admin')`,
           { userId, orgId, name: pending.name, email: ch.Email, passwordHash: pending.passwordHash },
         )
+        await run(`INSERT INTO ${t.OrganisationMembers} (OrganisationId, UserId, Role) VALUES (@orgId, @userId, N'admin')`, { orgId, userId })
       })
     }
 
-    const [row] = await query(`${USER_SELECT} WHERE u.Id = @id`, { id: userId })
-    if (!row || !row.IsActive) throw new HttpError(401, 'This account is not active.')
-    await query(`UPDATE ${t.Users} SET LastLoginAt = SYSUTCDATETIME() WHERE Id = @id`, { id: row.Id })
-    res.json(issueSession(row))
+    const session = await buildSession(userId)
+    await query(`UPDATE ${t.Users} SET LastLoginAt = SYSUTCDATETIME() WHERE Id = @id`, { id: userId })
+    res.json(session)
   }),
 )
 
@@ -231,14 +214,33 @@ router.post(
   }),
 )
 
-// GET /api/auth/me  ->  { user }
+// GET /api/auth/me  ->  { user }  (with every organisation the user belongs to)
 router.get(
   '/me',
   requireAuth,
   handle(async (req, res) => {
-    const [row] = await query(`${USER_SELECT} WHERE u.Id = @id`, { id: req.user.id })
-    if (!row || !row.IsActive) throw new HttpError(401, 'Account not found')
-    res.json({ user: toUser(row) })
+    res.json({ user: await describeUser(req.user.id, req.user.organisationId) })
+  }),
+)
+
+// POST /api/auth/switch-organisation  { organisationId }  ->  { token, user } working in that organisation
+router.post(
+  '/switch-organisation',
+  requireAuth,
+  handle(async (req, res) => {
+    const organisationId = requireString(req.body?.organisationId, 'organisationId', { max: 32 })
+    res.json(await buildSession(req.user.id, organisationId))
+  }),
+)
+
+// POST /api/auth/organisations  { name }  ->  { token, user }: creates an organisation (you are its admin) and opens it
+router.post(
+  '/organisations',
+  requireAuth,
+  handle(async (req, res) => {
+    const name = cleanOrganisationName(req.body?.name)
+    const orgId = await transaction((run) => createOrganisation(name, req.user.id, run))
+    res.status(201).json(await buildSession(req.user.id, orgId))
   }),
 )
 

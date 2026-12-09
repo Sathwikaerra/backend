@@ -24,6 +24,7 @@ try {
     `INSERT INTO ${t.Users} (Id, OrganisationId, Name, Email, PasswordHash, Role) VALUES (@userId, @orgId, @name, @email, @hash, N'admin')`,
     { userId, orgId, name: DEMO.name, email: DEMO.email, hash: await bcrypt.hash(DEMO.password, 10) },
   )
+  await query(`INSERT INTO ${t.OrganisationMembers} (OrganisationId, UserId, Role) VALUES (@orgId, @userId, N'admin')`, { orgId, userId })
 
   const templates = [
     ['Mutual NDA', 'A template for a mutual non-disclosure agreement.', 'nda'],

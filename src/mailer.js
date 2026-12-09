@@ -440,6 +440,27 @@ Signing of "${contractName}" is complete. The attached file is the Audit Trail /
   }, [`document: ${contractName} (Audit Trail / Certificate of Completion PDF attached, ${Math.round(pdf.length / 1024)} KB)`])
 }
 
+// Invitation to join an organisation (Manage organisation -> Invite)
+export async function sendOrganisationInvite({ to, orgName, inviterName, role, link, expiresAt }) {
+  const roleText = role === 'admin' ? 'an admin' : 'a member'
+  const until = expiresAt ? new Date(expiresAt).toUTCString().replace(/:\d\d GMT$/, ' UTC') : null
+  const text = `Hi,
+
+${inviterName || 'A colleague'} invited you to join "${orgName}" on Esign Builder as ${roleText}.
+
+Accept the invitation: ${link}${until ? `\n\nThis link works until ${until}.` : ''}`
+  const html = layout({
+    body: `<p style="margin:0 0 12px">Hi,</p>
+          <p style="margin:0 0 12px"><b>${escapeHtml(inviterName || 'A colleague')}</b> invited you to join <b>${escapeHtml(orgName)}</b> on Esign Builder as ${roleText}.</p>
+          <p style="margin:0;color:#6d6887;font-size:13px">You will share this organisation's workflows, templates and contracts.${until ? ` The link works until ${escapeHtml(until)}.` : ''}</p>`,
+    button: { label: 'Accept invitation', href: link },
+  })
+  return send('organisation invite', to, { subject: `You're invited to join ${orgName}`, text, html }, [
+    `organisation: ${orgName} (${role})`,
+    `invite link: ${link}`,
+  ])
+}
+
 // Tells the sender that a signer declined, or a reviewer rejected the document
 export async function sendSigningDeclined({ to, name, contractName, signerName, reason, review = false }) {
   const what = review ? 'rejected' : 'declined to sign'
