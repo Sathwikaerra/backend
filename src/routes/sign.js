@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { query, text, transaction, t } from '../db.js'
 import { sendSigningDeclined } from '../mailer.js'
-import { METHOD_LABELS, STATUS_SQL, ensureSignedDocument, finalizeContract, hashToken, inviteNext, logEvent } from '../signing.js'
+import { METHOD_LABELS, STATUS_SQL, ensureSignedDocument, finalizeInBackground, hashToken, inviteNext, logEvent } from '../signing.js'
 import { HttpError, badRequest, handle, notFound, parseJson } from '../utils.js'
 import { reverseGeocode } from '../geocode.js'
 import { allowedMethods, completeVerification, mayViewDocument, sandbox, startVerification, useVerification } from '../verification.js'
@@ -288,6 +288,10 @@ async function complete(me, req, { set, params, event, detail, verify }) {
   if (!view.canSign) throw new HttpError(409, view.blockedReason || 'This document cannot be completed right now.')
 
   const completed = await transaction(async (run) => {
+    // Locks the contract row first, so participants of the same contract complete one at a time.
+    // Without this, two last signers signing at once could each miss the other's uncommitted
+    // signature (read-committed snapshot: nobody finishes the contract) or deadlock.
+    await run(`SELECT Id FROM ${t.Contracts} WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`, { id: me.ContractId })
     if (verify) {
       const extra = await verify(run)
       params = { ...params, ...extra.params }
@@ -328,7 +332,9 @@ async function complete(me, req, { set, params, event, detail, verify }) {
   })
 
   if (completed) {
-    await finalizeContract(me.ContractId, req).catch((err) => console.error('[sign] could not finalise contract', me.ContractId, err))
+    // PDFs and completion emails are produced after the response, with automatic retries,
+    // so a slow SMTP server or proxy timeout cannot cut finalizing off half way
+    finalizeInBackground(me.ContractId, req)
   } else {
     await inviteNext(me.ContractId, req)
   }

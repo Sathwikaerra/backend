@@ -11,6 +11,11 @@ const transport = mail.host
       port: mail.port,
       secure: mail.secure,
       auth: mail.user ? { user: mail.user, pass: mail.password } : undefined,
+      // One reused connection instead of a new SMTP session per email, so a burst of
+      // completion emails (signed + audit for every signer) is not throttled by the provider
+      pool: true,
+      maxConnections: 1,
+      maxMessages: 100,
     })
   : null
 

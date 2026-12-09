@@ -981,6 +981,12 @@ async function setPdfStatus(contractId, kind, status, error = null, generated = 
   )
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+// A generation that has not finished within this many minutes is treated as abandoned (crash/restart) and may be reclaimed
+const PDF_STALE_MINUTES = 3
+// Callers that find another request generating the same PDF wait up to 90 s (180 x 500 ms) for it
+const PDF_WAIT_ATTEMPTS = 180
+
 async function ensurePdfDocument(contractId, kind) {
   const [existing] = await query(
     `SELECT FileName, Data, SizeBytes, Sha256 FROM ${t.ContractDocuments} WHERE ContractId = @contractId AND Kind = @kind`,
@@ -1006,15 +1012,15 @@ async function ensurePdfDocument(contractId, kind) {
        OUTPUT inserted.Id
        WHERE Id = @contractId AND (
          ${fields.status} IN (N'pending', N'failed', N'ready')
-         OR (${fields.status} = N'generating' AND (${fields.startedAt} IS NULL OR ${fields.startedAt} < DATEADD(minute, -15, SYSUTCDATETIME())))
+         OR (${fields.status} = N'generating' AND (${fields.startedAt} IS NULL OR ${fields.startedAt} < DATEADD(minute, -${PDF_STALE_MINUTES}, SYSUTCDATETIME())))
        )`,
       { contractId },
     )
     return claimed.length > 0
   }
   let claimed = await claimGeneration()
-  for (let attempt = 0; !claimed && attempt < 60; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 500))
+  for (let attempt = 0; !claimed && attempt < PDF_WAIT_ATTEMPTS; attempt += 1) {
+    await sleep(500)
     const [saved] = await query(
       `SELECT FileName, Data, SizeBytes, Sha256 FROM ${t.ContractDocuments} WHERE ContractId = @contractId AND Kind = @kind`,
       { contractId, kind },
@@ -1086,6 +1092,12 @@ async function recordCompletionEvent(contractId, req) {
   })
 }
 
+const SMTP_RETRY_DELAYS_MS = [2000, 5000, 15000]
+const TRANSIENT_SMTP_CODES = new Set(['ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'ECONNRESET', 'EDNS', 'ECONNREFUSED'])
+// 4xx SMTP replies are temporary by definition (421 too many connections, 450/451/452, 454 ...)
+const isTransientSmtpError = (err) =>
+  (err?.responseCode >= 400 && err.responseCode < 500) || TRANSIENT_SMTP_CODES.has(err?.code)
+
 async function deliverCompletionEmail(contractId, signer, kind, document, contractName) {
   const claimed = await query(
     `UPDATE ${t.ContractEmailDeliveries}
@@ -1093,15 +1105,27 @@ async function deliverCompletionEmail(contractId, signer, kind, document, contra
      OUTPUT inserted.Status
      WHERE ContractId = @contractId AND SignerOrder = @order AND Kind = @kind
        AND (Status IN (N'pending', N'failed')
-         OR (Status = N'sending' AND LastAttemptAt < DATEADD(minute, -15, SYSUTCDATETIME())))`,
+         OR (Status = N'sending' AND LastAttemptAt < DATEADD(minute, -5, SYSUTCDATETIME())))`,
     { contractId, order: signer.SignerOrder, kind },
   )
   if (!claimed.length) return
 
   try {
-    const sent = kind === 'signed'
-      ? await sendSigningCompleted({ to: signer.Email, name: signer.Name, contractName, fileName: document.fileName, pdf: document.data })
-      : await sendAuditTrailEmail({ to: signer.Email, name: signer.Name, contractName, fileName: document.fileName, pdf: document.data })
+    const sendOnce = () => kind === 'signed'
+      ? sendSigningCompleted({ to: signer.Email, name: signer.Name, contractName, fileName: document.fileName, pdf: document.data })
+      : sendAuditTrailEmail({ to: signer.Email, name: signer.Name, contractName, fileName: document.fileName, pdf: document.data })
+    // Temporary SMTP refusals (throttling, dropped connections) are retried a few times before giving up
+    let sent
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        sent = await sendOnce()
+        break
+      } catch (err) {
+        if (attempt >= SMTP_RETRY_DELAYS_MS.length || !isTransientSmtpError(err)) throw err
+        console.warn(`[signing] ${kind} email to signer ${signer.SignerOrder} of contract ${contractId} hit a temporary SMTP error (${err.responseCode || err.code || err.message}); retrying`)
+        await sleep(SMTP_RETRY_DELAYS_MS[attempt])
+      }
+    }
     if (!sent) throw new Error('SMTP is not configured; email was not delivered')
     await query(
       `UPDATE ${t.ContractEmailDeliveries}
@@ -1109,17 +1133,46 @@ async function deliverCompletionEmail(contractId, signer, kind, document, contra
        WHERE ContractId = @contractId AND SignerOrder = @order AND Kind = @kind AND Status = N'sending'`,
       { contractId, order: signer.SignerOrder, kind },
     )
-  } catch (err) {
-    const error = [err.code, err.responseCode].filter(Boolean).join(' / ')
-    const summary = error ? `Mail delivery failed (${error})` : 'Mail delivery failed'
-    await query(
-      `UPDATE ${t.ContractEmailDeliveries}
-       SET Status = N'failed', LastError = @error
-       WHERE ContractId = @contractId AND SignerOrder = @order AND Kind = @kind AND Status = N'sending'`,
-      { contractId, order: signer.SignerOrder, kind, error: summary },
-    )
-    console.error(`[signing] ${kind} completion email failed for contract ${contractId}: ${summary}`)
-  }
+  }catch (err) {
+  // Detailed SMTP error logging for production debugging
+  console.error(`[signing] ${kind} completion email SMTP error`, {
+    contractId,
+    signerOrder: signer.SignerOrder,
+    recipient: JSON.stringify(signer.Email),
+    kind,
+    code: err.code,
+    responseCode: err.responseCode,
+    response: err.response,
+    command: err.command,
+    message: err.message,
+    rejected: err.rejected,
+    rejectedErrors: err.rejectedErrors,
+  });
+
+  const error = [err.code, err.responseCode].filter(Boolean).join(' / ');
+  const summary = error
+    ? `Mail delivery failed (${error})`
+    : 'Mail delivery failed';
+
+  await query(
+    `UPDATE ${t.ContractEmailDeliveries}
+     SET Status = N'failed', LastError = @error
+     WHERE ContractId = @contractId
+       AND SignerOrder = @order
+       AND Kind = @kind
+       AND Status = N'sending'`,
+    {
+      contractId,
+      order: signer.SignerOrder,
+      kind,
+      error: summary,
+    },
+  );
+
+  console.error(
+    `[signing] ${kind} completion email failed for contract ${contractId}: ${summary}`
+  );
+}
 }
 
 // Completes document generation and both independent email deliveries; failed emails can be retried.
@@ -1180,4 +1233,33 @@ export async function finalizeContract(contractId, req) {
      FROM ${t.ContractEmailDeliveries} WHERE ContractId = @contractId ORDER BY SignerOrder, Kind`,
     { contractId },
   )
+}
+
+// Delays before finalize is tried again when a PDF could not be built or an email was not delivered
+const FINALIZE_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000]
+
+/*
+ * Runs finalizeContract without holding up the caller's HTTP response, and tries again later
+ * while a PDF is missing or any completion email is still pending/failed. Every step of
+ * finalizeContract is idempotent (stored PDFs are reused, sent emails are never re-sent).
+ */
+export function finalizeInBackground(contractId, req, attempt = 0) {
+  const retry = (reason) => {
+    if (attempt >= FINALIZE_RETRY_DELAYS_MS.length) {
+      console.error(`[signing] giving up automatic finalize for contract ${contractId} after ${attempt + 1} attempts: ${reason}`)
+      return
+    }
+    const delay = FINALIZE_RETRY_DELAYS_MS[attempt]
+    console.warn(`[signing] finalize for contract ${contractId} incomplete (${reason}); retrying in ${Math.round(delay / 1000)} s`)
+    setTimeout(() => finalizeInBackground(contractId, req, attempt + 1), delay).unref?.()
+  }
+  finalizeContract(contractId, req)
+    .then((deliveries) => {
+      const open = deliveries.filter((d) => d.status !== 'sent')
+      if (open.length) retry(open.map((d) => `${d.kind}#${d.signerOrder}:${d.status}`).join(', '))
+    })
+    .catch((err) => {
+      console.error('[signing] could not finalise contract', contractId, err)
+      retry(err.message)
+    })
 }
