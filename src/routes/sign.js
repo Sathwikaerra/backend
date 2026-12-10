@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { query, text, transaction, t } from '../db.js'
 import { sendSigningDeclined } from '../mailer.js'
-import { METHOD_LABELS, STATUS_SQL, ensureSignedDocument, finalizeInBackground, hashToken, inviteNext, logEvent } from '../signing.js'
+import { METHOD_LABELS, STATUS_SQL, buildSignedPdf, ensureSignedDocument, finalizeInBackground, hashToken, inviteNext, logEvent } from '../signing.js'
 import { HttpError, badRequest, handle, notFound, parseJson } from '../utils.js'
 import { reverseGeocode } from '../geocode.js'
 import { allowedMethods, completeVerification, mayViewDocument, sandbox, startVerification, useVerification } from '../verification.js'
@@ -138,18 +138,33 @@ router.get(
   }),
 )
 
-// GET /api/sign/:token/document
+/*
+ * GET /api/sign/:token/document[?kind=original|current]
+ *   (no kind)  what the page shows: the signed PDF once completed, otherwise the original
+ *   original   always the PDF as it was uploaded
+ *   current    the document with every signature given so far (built on demand while signing is
+ *              still in progress, never stored); the final signed PDF once completed
+ */
 router.get(
   '/:token/document',
   handle(async (req, res) => {
     const me = await findSigner(req.params.token)
     if (!(await mayViewDocument(me, req.query.challengeId))) throw new HttpError(403, 'Verify your identity to open the document')
+    const kind = req.query.kind
+    if (kind !== undefined && kind !== 'original' && kind !== 'current') throw badRequest('kind must be original or current')
+    const originalFile = async () =>
+      (await query(`SELECT FileName, Data FROM ${t.ContractDocuments} WHERE ContractId = @id AND Kind = N'original'`, { id: me.ContractId }))[0]
     let file
-    if (me.Status === 'completed') {
+    if (kind === 'original') {
+      file = await originalFile()
+    } else if (kind === 'current' && me.Status !== 'completed') {
+      const base = String(me.ContractName || 'contract').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 150) || 'contract'
+      file = { FileName: `${base} - signed so far.pdf`, Data: await buildSignedPdf(me.ContractId, { partial: true }) }
+    } else if (me.Status === 'completed') {
       const signed = await ensureSignedDocument(me.ContractId)
       file = { FileName: signed.fileName, Data: signed.data }
     } else {
-      ;[file] = await query(`SELECT FileName, Data FROM ${t.ContractDocuments} WHERE ContractId = @id AND Kind = N'original'`, { id: me.ContractId })
+      file = await originalFile()
     }
     if (!file) throw notFound('Document')
     res.set('Content-Type', 'application/pdf')

@@ -218,7 +218,9 @@ export async function loadForPdf(contractId, includeSignedHash = false) {
 }
 
 // Draws each signature into its boxes and adds the existing footer to every document page.
-export async function buildSignedPdf(contractId) {
+// partial: a copy of a contract that is still being signed - only the signatures given so far,
+// no organisation stamp (that belongs to completion) and every page marked as an in-progress copy.
+export async function buildSignedPdf(contractId, { partial = false } = {}) {
   const { c, signers, original } = await loadForPdf(contractId)
   if (!c || !original) throw new Error('The contract document is missing')
 
@@ -259,7 +261,7 @@ export async function buildSignedPdf(contractId) {
       const ih = img.height * scale
       page.drawImage(img, { x: x + (w - iw) / 2, y: y + caption * 1.5 + (areaH - ih) / 2, width: iw, height: ih })
       page.drawText(safe(`${signer.Name} - ${fmt(signer.SignedAt)}`), { x: x + 2, y: y + caption * 0.4, size: caption, font, color: grey, maxWidth: w - 4 })
-    } else if (participant?.kind === 'auto') {
+    } else if (participant?.kind === 'auto' && !partial) {
       const size = Math.max(5, Math.min(9, h * 0.2))
       page.drawText(safe(`Digitally signed by ${c.OrgName}`), { x: x + 3, y: y + h / 2 + 1, size, font: bold, color: brand, maxWidth: w - 6 })
       page.drawText(safe(fmt(c.CompletedAt || new Date())), { x: x + 3, y: y + h / 2 - size - 1, size: size * 0.85, font, color: grey, maxWidth: w - 6 })
@@ -268,7 +270,10 @@ export async function buildSignedPdf(contractId) {
 
   for (const [i, page] of pages.entries()) {
     const crop = page.getCropBox()
-    page.drawText(safe(`Contract ${c.Id} - signed electronically - page ${i + 1} of ${pages.length}`), {
+    const label = partial
+      ? `Contract ${c.Id} - in progress, signatures so far - copy generated ${fmt(new Date())} - page ${i + 1} of ${pages.length}`
+      : `Contract ${c.Id} - signed electronically - page ${i + 1} of ${pages.length}`
+    page.drawText(safe(label), {
       x: crop.x + 18,
       y: crop.y + 8,
       size: 6,
