@@ -172,7 +172,16 @@ export async function inviteNext(contractId, req) {
 /* ---------------- Signed PDF ---------------- */
 
 // Standard PDF fonts only cover Latin-1; anything else is replaced so drawing never fails
-const safe = (s) => String(s ?? '').replace(/[^\x20-\x7E\xA0-\xFF]/g, '?')
+// PDF standard fonts only cover Latin-1: common punctuation is mapped to plain equivalents, anything else becomes '?'
+const safe = (s) =>
+  String(s ?? '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u2022\u2023\u25CF]/g, '\u00B7')
+    .replace(/[\u00A0\u2000-\u200B\u202F]/g, ' ')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, '?')
 const fmt = (d) => (d ? `${new Date(d).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '-')
 
 function dataUrlToBytes(dataUrl) {
@@ -180,7 +189,7 @@ function dataUrlToBytes(dataUrl) {
   return m ? Buffer.from(m[1], 'base64') : null
 }
 
-async function loadForPdf(contractId, includeSignedHash = false) {
+export async function loadForPdf(contractId, includeSignedHash = false) {
   const [c] = await query(
     `SELECT c.Id, c.Name, c.WorkflowName, c.SigningMethod, c.Status, c.Estamping, c.CreatedAt, c.CompletedAt, c.BoxesJson, c.ParticipantsJson,
             o.Name AS OrgName, u.Name AS SenderName, u.Email AS SenderEmail
@@ -602,40 +611,85 @@ export async function toGrayscaleBytes(bytes) {
 }
 const embedImage = async (doc, bytes) => (bytes[0] === 0x89 && bytes[1] === 0x50 ? doc.embedPng(bytes) : doc.embedJpg(bytes))
 
-export async function buildAuditTrailPdf(contractId) {
-  const { c, signers, original, signed } = await loadForPdf(contractId, true)
-  if (!c || !original) throw new Error('The contract document is missing')
+// Fingerprint glyph (Lucide "fingerprint", ISC licence) on a 24x24 grid, drawn as stroked SVG paths
+const FINGERPRINT_PATHS = [
+  'M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4',
+  'M14 13.12c0 2.38 0 6.38-1 8.88',
+  'M17.29 21.02c.12-.6.43-2.3.5-3.02',
+  'M2 12a10 10 0 0 1 18-6',
+  'M2 16h.01',
+  'M21.8 16c.2-2 .131-5.354 0-6',
+  'M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2',
+  'M8.65 22c.21-.66.45-1.32.57-2',
+  'M9 6.8a6 6 0 0 1 9 5.2v2',
+]
 
+// Audit trail colours (match the web app: blue / slate, green-amber-red for status)
+const AT = {
+  blue: rgb(0.114, 0.306, 0.847),
+  blueDark: rgb(0.118, 0.227, 0.541),
+  blueMid: rgb(0.231, 0.51, 0.965),
+  blueSoft: rgb(0.937, 0.961, 1),
+  blueLine: rgb(0.749, 0.835, 0.996),
+  ink: rgb(0.059, 0.09, 0.165),
+  text: rgb(0.2, 0.255, 0.333),
+  muted: rgb(0.392, 0.455, 0.545),
+  line: rgb(0.886, 0.91, 0.941),
+  panel: rgb(0.973, 0.98, 0.988),
+  white: rgb(1, 1, 1),
+  green: rgb(0.086, 0.502, 0.239),
+  greenDot: rgb(0.086, 0.639, 0.29),
+  greenSoft: rgb(0.863, 0.988, 0.906),
+  amber: rgb(0.706, 0.325, 0.035),
+  amberSoft: rgb(0.996, 0.953, 0.78),
+  red: rgb(0.745, 0.071, 0.235),
+  redSoft: rgb(1, 0.894, 0.902),
+  violet: rgb(0.486, 0.227, 0.929),
+}
+
+const EVENT_LABELS = {
+  created: 'Contract created',
+  invited: 'Invited',
+  viewed: 'Viewed',
+  approved: 'Approved',
+  signed: 'Signed',
+  rejected: 'Rejected',
+  declined: 'Declined',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+  reminded: 'Reminder sent',
+  link_reissued: 'Link reissued',
+}
+
+// Loads the stored evidence and renders the audit trail PDF.
+export async function buildAuditTrailPdf(contractId) {
+  const data = await loadForPdf(contractId, true)
+  if (!data.c || !data.original) throw new Error('The contract document is missing')
+  return renderAuditTrailPdf(data, contractId)
+}
+
+/*
+ * Audit Trail / Certificate of Completion, A4:
+ *   blue header band - document summary - key facts - integrity hashes - one card per participant
+ *   (timeline | details | method & proof with face scan or fingerprint, live photo, signature) - activity history.
+ * Pure rendering: everything it shows comes from `data`, so it can be exercised without a database.
+ */
+export async function renderAuditTrailPdf({ c, signers, events = [], original, signed }, contractId = c?.Id) {
   const pdf = await PDFDocument.create()
-  const font = await pdf.embedFont(StandardFonts.TimesRoman)
-  const bold = await pdf.embedFont(StandardFonts.TimesRomanBold)
+  pdf.setTitle(safe(`Audit Trail - ${c.Name}`))
+  pdf.setSubject('Audit Trail / Certificate of Completion')
+  pdf.setProducer('Esign Builder')
   const sans = await pdf.embedFont(StandardFonts.Helvetica)
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold)
+  const mono = await pdf.embedFont(StandardFonts.Courier)
   const logo = await loadAuditLogo(pdf)
-  const ink = rgb(0.1, 0.1, 0.1)
-  const muted = rgb(0.4, 0.4, 0.4)
-  const rule = rgb(0.78, 0.78, 0.8)
-  const strongRule = rgb(0.55, 0.55, 0.58)
-  const band = rgb(0.95, 0.95, 0.96)
-  const brand = rgb(0.07, 0.07, 0.07) // headings: near-black
-  const headingBlue = rgb(0.91, 0.91, 0.92) // header / tag fill: light grey
-  const gridColor = rgb(0.68, 0.68, 0.7)
-  const images = new Map()
-  for (const signer of signers) {
-    const bytes = dataUrlToBytes(signer.SignatureImage)
-    if (!bytes) continue
-    try {
-      images.set(signer.SignerOrder, await embedImage(pdf, await toGrayscaleBytes(bytes)))
-    } catch {
-      console.warn(`[signing] signature image could not be embedded for contract ${contractId}, signer order ${signer.SignerOrder}`)
-    }
-  }
 
   const W = 595
   const H = 842
-  const left = 46
-  const right = W - 46
-  const tableWidth = right - left
-  const bottom = 58
+  const left = 40
+  const right = W - 40
+  const width = right - left
+  const bottom = 62
   const pages = []
   let page
   let y
@@ -648,11 +702,9 @@ export async function buildAuditTrailPdf(contractId) {
       return null
     }
   }
-
-  // Word-wraps text (and '\n' breaks); tokens wider than the cell (emails, hashes) are hard-broken.
-  const wrapCell = (value, fnt, size, maxWidth) => {
+  const wrap = (value, fnt, size, maxWidth) => {
     const out = []
-    for (const paragraph of safe(String(value)).replace(/\r/g, '').split('\n')) {
+    for (const paragraph of safe(String(value ?? '')).replace(/\r/g, '').split('\n')) {
       let line = ''
       for (const word of paragraph.split(/\s+/).filter(Boolean)) {
         const candidate = line ? `${line} ${word}` : word
@@ -674,289 +726,458 @@ export async function buildAuditTrailPdf(contractId) {
     }
     return out.length ? out : ['']
   }
-  // Same, for a value that follows an inline bold label: the first line is shorter by the label width.
-  const wrapInline = (value, fnt, size, firstWidth, restWidth) => {
-    const out = []
-    let line = ''
-    const limit = () => (out.length === 0 ? firstWidth : restWidth)
-    for (const word of safe(String(value)).replace(/\s+/g, ' ').split(' ').filter(Boolean)) {
-      const candidate = line ? `${line} ${word}` : word
-      if (fnt.widthOfTextAtSize(candidate, size) <= limit()) {
-        line = candidate
-        continue
-      }
-      if (line) {
-        out.push(line)
-        line = ''
-      }
-      let rest = word
-      while (fnt.widthOfTextAtSize(rest, size) > limit()) {
-        let n = rest.length - 1
-        while (n > 1 && fnt.widthOfTextAtSize(rest.slice(0, n), size) > limit()) n -= 1
-        out.push(rest.slice(0, n))
-        rest = rest.slice(n)
-      }
-      line = rest
-    }
-    out.push(line)
-    return out
-  }
-  const fitImage = (image, maxWidth, maxHeight) => {
-    const scale = Math.min(maxWidth / image.width, maxHeight / image.height, 1)
+  const fit = (image, maxW, maxH) => {
+    const scale = Math.min(maxW / image.width, maxH / image.height, 1)
     return { width: image.width * scale, height: image.height * scale }
   }
+  const text = (value, x, top, size, fnt = sans, color = AT.text, opts = {}) =>
+    page.drawText(safe(value), { x, y: top - size, size, font: fnt, color, ...opts })
+  // Rounded rectangle whose top-left corner is (x, top)
+  const box = (x, top, w, h, { r = 8, fill, stroke, strokeWidth = 0.8, opacity } = {}) => {
+    const rr = Math.min(r, w / 2, h / 2)
+    page.drawSvgPath(
+      `M${rr} 0 H${w - rr} A${rr} ${rr} 0 0 1 ${w} ${rr} V${h - rr} A${rr} ${rr} 0 0 1 ${w - rr} ${h} H${rr} A${rr} ${rr} 0 0 1 0 ${h - rr} V${rr} A${rr} ${rr} 0 0 1 ${rr} 0 Z`,
+      { x, y: top, color: fill, borderColor: stroke, borderWidth: stroke ? strokeWidth : 0, opacity, borderOpacity: opacity },
+    )
+  }
+  const pill = (label, x, top, fg, bg, { size = 7, align = 'left', border } = {}) => {
+    const t = safe(label).toUpperCase()
+    const w = bold.widthOfTextAtSize(t, size) + 14
+    const px = align === 'right' ? x - w : x
+    box(px, top, w, size + 8, { r: (size + 8) / 2, fill: bg, stroke: border })
+    page.drawText(t, { x: px + 7, y: top - size - 3.2, size, font: bold, color: fg })
+    return w
+  }
+  const initials = (name) =>
+    safe(name || '?')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => w[0])
+      .slice(0, 2)
+      .join('')
+      .toUpperCase()
+
+  // ---------- Page chrome ----------
+  const generatedAt = fullTimestamp(new Date())
+  const docStatus = String(c.Status || '').toLowerCase()
+  const statusTone =
+    docStatus === 'completed' ? [AT.green, AT.greenSoft] : docStatus === 'incomplete' ? [AT.amber, AT.amberSoft] : [AT.red, AT.redSoft]
+  const statusLabel = docStatus === 'incomplete' ? 'In progress' : c.Status ? c.Status.charAt(0).toUpperCase() + c.Status.slice(1) : 'Unknown'
 
   const newPage = () => {
     page = pdf.addPage([W, H])
     pages.push(page)
+    const first = pages.length === 1
+    const bandH = first ? 104 : 52
+    page.drawRectangle({ x: 0, y: H - bandH, width: W, height: bandH, color: AT.blue })
+    page.drawRectangle({ x: 0, y: H - bandH, width: W, height: 4, color: AT.blueDark })
+    page.drawCircle({ x: W - 70, y: H - 8, size: first ? 92 : 50, color: AT.blueMid, opacity: 0.45 })
+    page.drawCircle({ x: W - 150, y: H - bandH + 6, size: first ? 40 : 22, color: AT.blueMid, opacity: 0.3 })
+    let titleX = left
     if (logo) {
-      const scale = Math.min(132 / logo.width, 40 / logo.height)
-      const width = logo.width * scale
-      const height = logo.height * scale
-      page.drawImage(logo, { x: left, y: 786, width, height })
-      if (config.auditTrail.subtitle) page.drawText(safe(config.auditTrail.subtitle), { x: left, y: 772, size: 8.5, font: sans, color: muted })
-    } else if (config.auditTrail.subtitle) {
-      page.drawText(safe(config.auditTrail.subtitle), { x: left, y: 800, size: 10, font: bold, color: ink })
+      const tile = first ? 46 : 30
+      box(left, H - (bandH - tile) / 2, tile, tile, { r: 9, fill: AT.white })
+      const s = fit(logo, tile - 10, tile - 10)
+      page.drawImage(logo, { x: left + (tile - s.width) / 2, y: H - (bandH - tile) / 2 - tile + (tile - s.height) / 2, width: s.width, height: s.height })
+      titleX = left + tile + 12
     }
-    const title = 'AUDIT TRAIL'
-    page.drawText(title, { x: (W - bold.widthOfTextAtSize(title, 20)) / 2, y: 800, size: 20, font: bold, color: ink })
-    y = 740
+    if (first) {
+      text('AUDIT TRAIL', titleX, H - 26, 8.5, bold, AT.blueLine, { characterSpacing: 1.5 })
+      text('Certificate of Completion', titleX, H - 40, 20, bold, AT.white)
+      text(c.Name, titleX, H - 66, 10, sans, AT.blueSoft, { maxWidth: right - titleX - 150 })
+      pill(statusLabel, right, H - 28, statusTone[0], statusTone[1], { size: 8, align: 'right' })
+      const gen = `Generated ${generatedAt}`
+      text(gen, right - sans.widthOfTextAtSize(safe(gen), 7.5), H - 52, 7.5, sans, AT.blueSoft)
+      const org = config.auditTrail.subtitle || c.OrgName
+      if (org) text(org, right - sans.widthOfTextAtSize(safe(org), 7.5), H - 64, 7.5, sans, AT.blueLine)
+      y = H - bandH - 26
+    } else {
+      text('Audit Trail', titleX, H - 18, 12, bold, AT.white)
+      text(c.Name, titleX, H - 34, 8, sans, AT.blueSoft, { maxWidth: right - titleX - 140 })
+      pill(statusLabel, right, H - 18, statusTone[0], statusTone[1], { size: 7, align: 'right' })
+      y = H - bandH - 22
+    }
+  }
+  const ensure = (needed) => {
+    if (y - needed < bottom) newPage()
+  }
+  // A heading never sits alone at the foot of a page: `keepWith` reserves room for what follows it
+  const section = (title, subtitle, keepWith = 0) => {
+    ensure((subtitle ? 34 : 24) + keepWith)
+    page.drawRectangle({ x: left, y: y - 14, width: 3.5, height: 14, color: AT.blue })
+    text(title, left + 10, y - 1, 12, bold, AT.ink)
+    if (subtitle) text(subtitle, left + 10, y - 17, 8, sans, AT.muted, { maxWidth: width - 10 })
+    y -= subtitle ? 34 : 24
   }
 
-  // ---------- Document information: bold label | value, ruled rows ----------
   newPage()
-  const labelSize = 10
-  const valueSize = 10
-  const infoLead = 12.5
-  const infoValueX = left + 150
-  const infoValueWidth = right - infoValueX
-  const sender = [c.SenderName, c.SenderEmail ? `(${c.SenderEmail})` : null, c.OrgName].filter(Boolean).join(' - ')
-  const metadata = [
-    ['Document Name', c.Name],
-    ['Document ID / Contract ID', c.Id],
-    ['Workflow Name', c.WorkflowName],
-    ['Document Hash (SHA-256)', signed?.Sha256],
-    ['Status', c.Status],
-    ['Sent By', sender],
-    ['Signing Order', c.SigningMethod === 'parallel' ? 'Parallel' : c.SigningMethod === 'sequential' ? 'Sequential' : null],
-    ['Created Date and Time', fullTimestamp(c.CreatedAt)],
-    ['Completed Date and Time', fullTimestamp(c.CompletedAt)],
-    ['Original Document Name', original.FileName],
-    ['Original Document SHA-256', original.Sha256],
-    ['Stamp Details', c.Estamping],
-  ].filter(([, value]) => available(value))
 
-  for (const [label, value] of metadata) {
-    const labelLines = wrapCell(label, bold, labelSize, 140)
-    const lines = wrapCell(value, font, valueSize, infoValueWidth)
-    const height = Math.max(labelLines.length, lines.length) * infoLead + 14
-    if (y - height < bottom) newPage()
-    labelLines.forEach((line, i) => page.drawText(line, { x: left, y: y - 17 - i * infoLead, size: labelSize, font: bold, color: ink }))
-    lines.forEach((line, i) => page.drawText(line, { x: infoValueX, y: y - 17 - i * infoLead, size: valueSize, font, color: ink }))
-    y -= height
-    page.drawLine({ start: { x: left, y }, end: { x: right, y }, thickness: 0.6, color: rule })
+  // ---------- Key facts strip ----------
+  const signerRows = signers.filter((s) => s.Kind !== 'reviewer')
+  const signedCount = signerRows.filter((s) => s.Signed).length
+  const methodsUsed = [...new Set(signers.map((s) => s.SignedMethod).filter(Boolean))].map((m) => METHOD_LABELS[m] ?? m)
+  const turnaround =
+    c.CompletedAt && c.CreatedAt
+      ? (() => {
+          const ms = new Date(c.CompletedAt) - new Date(c.CreatedAt)
+          const h = ms / 3600000
+          return h < 1 ? `${Math.max(1, Math.round(ms / 60000))} min` : h < 48 ? `${Math.round(h)} h` : `${Math.round(h / 24)} days`
+        })()
+      : '-'
+  const facts = [
+    ['Participants', String(signers.length), AT.blue],
+    ['Signatures', `${signedCount} / ${signerRows.length}`, AT.green],
+    ['Turnaround', turnaround, AT.violet],
+    ['Signing order', c.SigningMethod === 'parallel' ? 'Parallel' : c.SigningMethod === 'sequential' ? 'Sequential' : '-', AT.blueDark],
+  ]
+  const factW = (width - 3 * 10) / 4
+  facts.forEach(([label, value, color], i) => {
+    const x = left + i * (factW + 10)
+    box(x, y, factW, 50, { r: 10, fill: AT.white, stroke: AT.line })
+    page.drawRectangle({ x: x + 12, y: y - 13, width: 18, height: 2.5, color })
+    text(label.toUpperCase(), x + 12, y - 18, 6.8, bold, AT.muted, { characterSpacing: 0.6 })
+    text(value, x + 12, y - 30, 13, bold, AT.ink, { maxWidth: factW - 20 })
+  })
+  y -= 66
+
+  // ---------- Document summary: two-column fields ----------
+  section('Document summary')
+  const sender = [c.SenderName, c.SenderEmail ? `(${c.SenderEmail})` : null].filter(Boolean).join(' ')
+  const fields = [
+    ['Document name', c.Name],
+    ['Document / Contract ID', c.Id],
+    ['Workflow', c.WorkflowName],
+    ['Status', statusLabel],
+    ['Sent by', sender],
+    ['Organisation', c.OrgName],
+    ['Created', fullTimestamp(c.CreatedAt)],
+    ['Completed', fullTimestamp(c.CompletedAt)],
+    ['Original file', original.FileName],
+    ['eStamp details', c.Estamping],
+  ].filter(([, v]) => available(v))
+  const colW = (width - 28 - 16) / 2
+  const fieldRows = []
+  for (let i = 0; i < fields.length; i += 2) fieldRows.push(fields.slice(i, i + 2))
+  const rowHeights = fieldRows.map((row) => Math.max(...row.map(([, v]) => wrap(v, sans, 9.2, colW).length)) * 11.5 + 18)
+  const summaryH = rowHeights.reduce((a, b) => a + b, 0) + 16
+  ensure(summaryH)
+  box(left, y, width, summaryH, { r: 12, fill: AT.white, stroke: AT.line })
+  let fy = y - 10
+  fieldRows.forEach((row, ri) => {
+    row.forEach(([label, value], ci) => {
+      const x = left + 14 + ci * (colW + 16)
+      text(label.toUpperCase(), x, fy - 2, 6.8, bold, AT.muted, { characterSpacing: 0.5 })
+      wrap(value, sans, 9.2, colW).forEach((line, li) => text(line, x, fy - 12 - li * 11.5, 9.2, ci === 0 && ri === 0 ? bold : sans, AT.ink))
+    })
+    fy -= rowHeights[ri]
+    if (ri < fieldRows.length - 1) page.drawLine({ start: { x: left + 14, y: fy + 3 }, end: { x: right - 14, y: fy + 3 }, thickness: 0.5, color: AT.line })
+  })
+  y -= summaryH + 16
+
+  // ---------- Integrity ----------
+  const hashes = [
+    ['Original document SHA-256', original.Sha256],
+    ['Signed document SHA-256', signed?.Sha256],
+  ].filter(([, v]) => available(v))
+  if (hashes.length) {
+    const hashH = 40 + hashes.length * 24
+    ensure(hashH + 30)
+    box(left, y, width, hashH, { r: 12, fill: AT.blueSoft, stroke: AT.blueLine })
+    // shield mark
+    page.drawSvgPath('M8 0 L16 3 V8 C16 13 12.5 16.5 8 18 C3.5 16.5 0 13 0 8 V3 Z', { x: left + 14, y: y - 12, color: AT.blue })
+    page.drawSvgPath('M4.5 9 L7 11.5 L11.8 6.5', { x: left + 14, y: y - 12, borderColor: AT.white, borderWidth: 1.6 })
+    text('Document integrity', left + 38, y - 12, 9.5, bold, AT.blueDark)
+    text('Any change to the document changes these fingerprints.', left + 38, y - 24, 7.5, sans, AT.muted)
+    hashes.forEach(([label, value], i) => {
+      const hy = y - 42 - i * 24
+      text(label, left + 38, hy, 7, bold, AT.text)
+      text(value, left + 38, hy - 10, 7.6, mono, AT.ink, { maxWidth: width - 52 })
+    })
+    y -= hashH + 22
   }
 
-  // ---------- About the Audit Trail: grey band ----------
-  const about = 'This audit trail provides a record of the electronic signing process, including document information, participant identities, verification details and signing timestamps.'
-  const aboutLines = wrapCell(about, font, 8.8, infoValueWidth - 10)
-  const aboutHeight = Math.max(38, aboutLines.length * 11 + 20)
-  if (y - aboutHeight - 60 < bottom) newPage()
-  page.drawRectangle({ x: left, y: y - aboutHeight, width: tableWidth, height: aboutHeight, color: band })
-  page.drawText('About the Audit Trail', { x: left + 10, y: y - aboutHeight / 2 - 3.5, size: labelSize, font: bold, color: ink })
-  aboutLines.forEach((line, i) => page.drawText(line, { x: infoValueX, y: y - 15 - i * 11, size: 8.8, font, color: ink }))
-  y -= aboutHeight + 22
+  // ---------- About ----------
+  const about =
+    'This certificate records the electronic signing of the document above: who took part, how each identity was verified, the evidence captured (face scan, fingerprint match, live photo, location) and the time of every step. The SHA-256 fingerprints let anyone confirm the document has not changed since it was signed.'
+  const aboutLines = wrap(about, sans, 7.8, width - 28)
+  const aboutH = aboutLines.length * 10 + 30
+  ensure(aboutH)
+  box(left, y, width, aboutH, { r: 10, fill: AT.panel, stroke: AT.line })
+  text('About this audit trail', left + 14, y - 11, 8.6, bold, AT.ink)
+  aboutLines.forEach((l, i) => text(l, left + 14, y - 25 - i * 10, 7.8, sans, AT.muted))
+  y -= aboutH + 22
 
-  // ---------- Participants: Sr. No. | Name & Contact | Date | Details ----------
+  // ---------- Participants ----------
   const participants = signers.map((s, index) => ({ ...s, serial: index + 1, role: s.Kind === 'reviewer' ? 'Reviewer' : 'Signer' }))
   if (c.SenderName || c.SenderEmail) {
-    const senderParticipant = participants.find((s) => s.Email?.toLowerCase() === c.SenderEmail?.toLowerCase())
-    if (senderParticipant) senderParticipant.role += ' / Invitation Sender'
-    else participants.push({ serial: participants.length + 1, Name: c.SenderName, Email: c.SenderEmail, Kind: 'sender', role: 'Invitation Sender' })
+    const existing = participants.find((s) => s.Email?.toLowerCase() === c.SenderEmail?.toLowerCase())
+    if (existing) existing.role += ' / Sender'
+    else participants.push({ serial: participants.length + 1, Name: c.SenderName, Email: c.SenderEmail, Kind: 'sender', role: 'Sender' })
   }
 
-  const photos = new Map()
-  for (const participant of participants) {
-    if (!participant.PhotoImage) continue
+  // Signatures are PNG; face scans and live photos are JPEG
+  const embedFromDataUrl = async (value, what, who) => {
+    const m = /^data:image\/(png|jpe?g);base64,([A-Za-z0-9+/=]+)$/.exec(String(value || ''))
+    if (!m) return null
+    const bytes = Buffer.from(m[2], 'base64')
     try {
-      photos.set(participant.serial, await embedImage(pdf, await toGrayscaleBytes(Buffer.from(participant.PhotoImage.split(',')[1] ?? '', 'base64'))))
-    } catch {
-      console.warn(`[signing] a live photo could not be embedded for contract ${contractId}`)
+      return await embedImage(pdf, new Uint8Array(bytes))
+    } catch (err) {
+      console.warn(`[signing] ${what} could not be embedded for contract ${contractId}, participant ${who}: ${err.message}`)
+      return null
     }
   }
 
-  // ---- layout constants (card layout) ----
-  const padX = 10
-  const padY = 9
-  const cardHeaderH = 36
-  const cardGap = 12
-  const soft = rgb(0.34, 0.34, 0.37) // muted grey for secondary text
-  const zebra = rgb(0.965, 0.965, 0.97)
-  const timelineW = 128
-  const sigW = 128
-  const zone = { time: { x: left, w: timelineW }, details: { x: left + timelineW, w: tableWidth - timelineW - sigW }, sig: { x: right - sigW, w: sigW } }
-
-  const method = (p) => {
-    const m = p.SignedMethod ?? p.Method
-    return m ? (METHOD_LABELS[m] ?? m) : null
-  }
-  const sigType = (p) => (p.SignatureType === 'stamp' ? 'Generated' : p.SignatureType === 'type' ? 'Typed' : p.SignatureType === 'draw' ? 'Drawn' : null)
-  const status = (p) => (p.Kind === 'sender' ? null : p.DeclinedAt ? (p.Kind === 'reviewer' ? 'Rejected' : 'Declined') : p.Signed ? (p.Kind === 'reviewer' ? 'Approved' : 'Signed') : 'Pending')
-  // Monochrome status badges: solid black = completed, outlined = pending, dark grey = declined / rejected.
-  const solid = [rgb(0.07, 0.07, 0.07), rgb(1, 1, 1)]
+  const statusOf = (p) =>
+    p.Kind === 'sender' ? null : p.DeclinedAt ? (p.Kind === 'reviewer' ? 'Rejected' : 'Declined') : p.Signed ? (p.Kind === 'reviewer' ? 'Approved' : 'Signed') : 'Pending'
   const statusColors = {
-    Signed: solid,
-    Approved: solid,
-    Pending: [rgb(1, 1, 1), rgb(0.07, 0.07, 0.07)],
-    Declined: [rgb(0.38, 0.38, 0.4), rgb(1, 1, 1)],
-    Rejected: [rgb(0.38, 0.38, 0.4), rgb(1, 1, 1)],
+    Signed: [AT.green, AT.greenSoft],
+    Approved: [AT.green, AT.greenSoft],
+    Pending: [AT.amber, AT.amberSoft],
+    Declined: [AT.red, AT.redSoft],
+    Rejected: [AT.red, AT.redSoft],
   }
+  const sigType = (p) => (p.SignatureType === 'stamp' ? 'Generated by method' : p.SignatureType === 'type' ? 'Typed' : p.SignatureType === 'draw' ? 'Drawn' : null)
 
-  // ---- cell items: each has a height and a draw(x, top) ----
-  const drawTag = (label, x, top, bg, fg) => {
-    const text = safe(label).toUpperCase()
-    const width = bold.widthOfTextAtSize(text, 7.2) + 10
-    page.drawRectangle({ x, y: top - 12.5, width, height: 12.5, color: bg })
-    page.drawText(text, { x: x + 5, y: top - 9, size: 7.2, font: bold, color: fg })
-    return width
-  }
-  const stampItem = (label, value, width) => {
-    const lines = wrapCell(value, font, 8.6, width)
-    return {
-      height: 12.5 + 4 + lines.length * 10.8 + 8,
-      draw: (x, top) => {
-        drawTag(label, x, top, headingBlue, brand)
-        lines.forEach((line, i) => page.drawText(line, { x, y: top - 12.5 - 4 - 7.6 - i * 10.8, size: 8.6, font, color: ink }))
-      },
-    }
-  }
-  const kvLabelW = 70
-  const kvItem = (label, value, width) => {
-    const lines = wrapCell(value, font, 8.4, width - kvLabelW)
-    const labelLines = wrapCell(label, bold, 7.9, kvLabelW - 6)
-    return {
-      height: Math.max(lines.length * 10.6, labelLines.length * 9.6) + 4.5,
-      draw: (x, top) => {
-        labelLines.forEach((line, i) => page.drawText(line, { x, y: top - 7.6 - i * 9.6, size: 7.9, font: bold, color: brand }))
-        lines.forEach((line, i) => page.drawText(line, { x: x + kvLabelW, y: top - 7.8 - i * 10.6, size: 8.4, font, color: ink }))
-      },
-    }
-  }
-  const imageItem = (label, image, size) => ({
-    height: 12.5 + 5 + size.height + 8 + 6,
-    draw: (x, top) => {
-      drawTag(label, x, top, headingBlue, brand)
-      const boxTop = top - 12.5 - 5
-      page.drawRectangle({ x, y: boxTop - size.height - 8, width: size.width + 12, height: size.height + 8, color: rgb(1, 1, 1), borderColor: gridColor, borderWidth: 0.6 })
-      page.drawImage(image, { x: x + 6, y: boxTop - size.height - 4, width: size.width, height: size.height })
-    },
-  })
-  const stackHeight = (items) => items.reduce((sum, item) => sum + item.height, 0)
-  const drawStack = (items, x, top) => {
-    let cursor = top
-    for (const item of items) {
-      item.draw(x, cursor)
-      cursor -= item.height
-    }
-  }
-  // Right-aligned chip drawn in the card header; returns its width so the next chip can sit to its left.
-  const drawHeaderChip = (text, bg, fg, rightX, top) => {
-    const label = safe(text).toUpperCase()
-    const width = bold.widthOfTextAtSize(label, 7) + 12
-    const x = rightX - width
-    page.drawRectangle({ x, y: top - 24, width, height: 14, color: bg, borderColor: rgb(0.07, 0.07, 0.07), borderWidth: 0.7 })
-    page.drawText(label, { x: x + 6, y: top - 20, size: 7, font: bold, color: fg })
-    return width
-  }
+  let participantsHeading = false
 
-  // ---- build each participant card's content ----
-  const records = participants.map((p, index) => {
+  const headerH = 46
+  const pad = 12
+  const timeW = 132
+  const proofW = 150
+  const detailW = width - timeW - proofW
+  const zones = { time: left, details: left + timeW, proof: right - proofW }
+
+  for (const p of participants) {
+    const evidence = parseJson(p.VerificationJson) || {}
     const location = parseJson(p.LocationJson)
-    const certificate = parseJson(p.VerificationJson)?.certificate
-    const coords = location && available(location.lat) && available(location.lng)
-      ? `${location.lat}, ${location.lng}${location.accuracy != null ? ` (accuracy ${location.accuracy} m)` : ''}`
-      : null
-    const timeW = zone.time.w - padX * 2
-    const detailsW = zone.details.w - padX * 2
-    const sigInnerW = zone.sig.w - padX * 2 - 12
+    const methodId = p.SignedMethod ?? (p.Kind === 'sender' ? null : p.Method)
+    const methodLabel = methodId ? (METHOD_LABELS[methodId] ?? methodId) : null
+    const coords =
+      location && available(location.lat) && available(location.lng)
+        ? `${location.lat}, ${location.lng}${location.accuracy != null ? ` (within ${location.accuracy} m)` : ''}`
+        : null
 
-    // Left: timeline.
-    const timeItems = [
-      ['Invited', fullTimestamp(p.InvitedAt)],
-      ['Viewed', fullTimestamp(p.ViewedAt)],
-      [p.Kind === 'reviewer' ? 'Approved' : 'Signed', fullTimestamp(p.SignedAt)],
-    ].filter(([, v]) => available(v)).map(([l, v]) => stampItem(l, v, timeW))
+    // Timeline
+    const steps = [
+      ['Invited', p.InvitedAt, AT.blue],
+      ['Viewed', p.ViewedAt, AT.blueMid],
+      [p.Kind === 'reviewer' ? 'Approved' : 'Signed', p.SignedAt, AT.greenDot],
+      [p.Kind === 'reviewer' ? 'Rejected' : 'Declined', p.DeclinedAt, AT.red],
+    ].filter(([, v]) => available(v))
+    const timeH = steps.length ? steps.length * 34 - 6 : 0
 
-    // Middle: verification, device and location as a label / value list.
-    const detailItems = [
-      ['IP Address', p.SignedIp],
+    // Details (label / value)
+    const kvLabelW = 74
+    const details = [
       ['Verification', p.Verification],
-      ['Method', method(p)],
-      ['Sig. Type', sigType(p)],
+      ['Aadhaar', evidence.aadhaar],
+      ['IP address', p.SignedIp],
       ['Browser / OS', auditBrowser(p.SignedUserAgent)],
-      ['Device', p.SignedUserAgent],
-      ['Comment', p.ReviewComment],
-      ['Decline Reason', p.DeclineReason],
+      ['Signature', sigType(p)],
       ['Location', coords],
       ['Address', p.LocationAddress],
-      ['Cert. Subject', certificate?.subject],
-      ['Cert. Issuer', certificate?.issuer],
-      ['Cert. Serial', certificate?.serial],
-      ['Cert. Valid Until', certificate?.validTo],
-    ].filter(([, v]) => available(v)).map(([l, v]) => kvItem(l, v, detailsW))
+      ['Comment', p.ReviewComment],
+      ['Decline reason', p.DeclineReason],
+      ['Certificate', evidence.certificate?.subject],
+      ['Issuer', evidence.certificate?.issuer],
+      ['Serial', evidence.certificate?.serial],
+      ['Valid until', evidence.certificate?.validTo],
+    ]
+      .filter(([, v]) => available(v))
+      .map(([label, value]) => {
+        const lines = wrap(value, sans, 8.2, detailW - pad * 2 - kvLabelW)
+        return { label, lines, h: lines.length * 10.4 + 6 }
+      })
+    const detailsH = details.reduce((a, d) => a + d.h, 0)
 
-    // Right: live photo and signature in framed boxes.
-    const sigItems = []
-    const photo = photos.get(p.serial)
-    if (photo) sigItems.push(imageItem('Live Photo', photo, fitImage(photo, Math.min(sigInnerW, 90), 50)))
-    const signature = images.get(p.SignerOrder)
-    if (signature) sigItems.push(imageItem('Signature', signature, fitImage(signature, sigInnerW, 46)))
+    // Method & proof column
+    const innerProof = proofW - pad * 2
+    const proof = []
+    if (methodLabel) {
+      const lines = wrap(methodLabel, bold, 8.6, innerProof)
+      proof.push({ h: 16 + lines.length * 10.5 + 6, draw: (x, top) => {
+        text('METHOD & PROOF', x, top, 6.6, bold, AT.muted, { characterSpacing: 0.6 })
+        lines.forEach((l, i) => text(l, x, top - 12 - i * 10.5, 8.6, bold, AT.blueDark))
+      } })
+    }
+    if (methodId === 'AADHAAR_FACE') {
+      const face = await embedFromDataUrl(evidence.photo, 'face scan', p.serial)
+      if (face) {
+        const s = fit(face, innerProof - 10, 96)
+        proof.push({ h: s.height + 10 + 22, draw: (x, top) => {
+          box(x, top, s.width + 10, s.height + 10, { r: 8, fill: AT.white, stroke: AT.blueLine, strokeWidth: 1 })
+          page.drawImage(face, { x: x + 5, y: top - 5 - s.height, width: s.width, height: s.height })
+          // corner scan brackets
+          const bx = x + 2, by = top - 2, bw = s.width + 6, bh = s.height + 6, k = 9
+          ;[[bx, by, 1, -1], [bx + bw, by, -1, -1], [bx, by - bh, 1, 1], [bx + bw, by - bh, -1, 1]].forEach(([cx, cy, dx, dy]) => {
+            page.drawLine({ start: { x: cx, y: cy }, end: { x: cx + dx * k, y: cy }, thickness: 1.6, color: AT.blue })
+            page.drawLine({ start: { x: cx, y: cy }, end: { x: cx, y: cy + dy * k }, thickness: 1.6, color: AT.blue })
+          })
+          pill('Face matched', x, top - s.height - 16, AT.green, AT.greenSoft, { size: 6.5 })
+        } })
+      } else {
+        proof.push({ h: 22, draw: (x, top) => pill('Face authenticated', x, top, AT.green, AT.greenSoft, { size: 6.5 }) })
+      }
+    } else if (methodId === 'AADHAAR_FINGERPRINT') {
+      const meta = [evidence.quality != null ? `Scan quality ${evidence.quality}/100` : null, evidence.reference ? `Ref. ${evidence.reference}` : null].filter(Boolean)
+      const metaLines = meta.flatMap((m) => wrap(m, sans, 7.2, innerProof))
+      proof.push({ h: 58 + metaLines.length * 9 + 8, draw: (x, top) => {
+        page.drawCircle({ x: x + 26, y: top - 26, size: 26, color: AT.blueSoft, borderColor: AT.blueLine, borderWidth: 1 })
+        const scale = 1.75
+        FINGERPRINT_PATHS.forEach((d) => page.drawSvgPath(d, { x: x + 26 - 12 * scale, y: top - 26 + 12 * scale, scale, borderColor: AT.blue, borderWidth: 1.3, borderLineCap: 1 }))
+        pill('Matched', x + 60, top - 12, AT.green, AT.greenSoft, { size: 6.5 })
+        metaLines.forEach((l, i) => text(l, x, top - 60 - i * 9, 7.2, sans, AT.muted))
+      } })
+    } else if (methodId === 'AADHAAR_OTP' || methodId === 'SMART_ESIGN') {
+      proof.push({ h: 22, draw: (x, top) => pill('OTP verified', x, top, AT.green, AT.greenSoft, { size: 6.5 }) })
+    } else if (methodId === 'DSC_TOKEN') {
+      proof.push({ h: 22, draw: (x, top) => pill('Certificate signed', x, top, AT.green, AT.greenSoft, { size: 6.5 }) })
+    } else if (methodId === 'CLICKWRAP' && evidence.acceptedName) {
+      const lines = wrap(`Accepted as "${evidence.acceptedName}"`, sans, 7.6, innerProof)
+      proof.push({ h: 22 + lines.length * 9.5, draw: (x, top) => {
+        pill('Accepted', x, top, AT.green, AT.greenSoft, { size: 6.5 })
+        lines.forEach((l, i) => text(l, x, top - 18 - i * 9.5, 7.6, sans, AT.muted))
+      } })
+    }
+    const livePhoto = p.PhotoImage ? await embedFromDataUrl(p.PhotoImage, 'live photo', p.serial) : null
+    if (livePhoto) {
+      const s = fit(livePhoto, Math.min(innerProof - 10, 96), 64)
+      proof.push({ h: 12 + s.height + 10 + 8, draw: (x, top) => {
+        text('LIVE PHOTO', x, top, 6.6, bold, AT.muted, { characterSpacing: 0.6 })
+        box(x, top - 11, s.width + 10, s.height + 10, { r: 7, fill: AT.white, stroke: AT.line })
+        page.drawImage(livePhoto, { x: x + 5, y: top - 16 - s.height, width: s.width, height: s.height })
+      } })
+    }
+    const signature = p.SignatureImage ? await embedFromDataUrl(p.SignatureImage, 'signature', p.serial) : null
+    if (signature) {
+      const s = fit(signature, innerProof - 10, 44)
+      proof.push({ h: 12 + s.height + 10 + 4, draw: (x, top) => {
+        text('SIGNATURE', x, top, 6.6, bold, AT.muted, { characterSpacing: 0.6 })
+        box(x, top - 11, innerProof, s.height + 10, { r: 7, fill: AT.white, stroke: AT.line })
+        page.drawImage(signature, { x: x + (innerProof - s.width) / 2, y: top - 16 - s.height, width: s.width, height: s.height })
+      } })
+    }
+    const proofH = proof.reduce((a, item) => a + item.h, 0)
 
-    const bodyHeight = Math.max(stackHeight(timeItems), stackHeight(detailItems), stackHeight(sigItems))
-    return { p, index, timeItems, detailItems, sigItems, height: cardHeaderH + Math.max(bodyHeight + padY * 2, 40) }
-  })
-
-  const drawCard = (record) => {
-    const { p, index, height } = record
+    const bodyH = Math.max(timeH, detailsH, proofH, 30) + pad * 2
+    const cardH = headerH + bodyH
+    if (!participantsHeading) {
+      section('Participants', 'Who took part, how each identity was verified, and the evidence captured at signing', cardH + 12)
+      participantsHeading = true
+    }
+    ensure(cardH + 12)
     const top = y
-    const bodyTop = top - cardHeaderH
-    const cardBottom = top - height
-    // Header band: serial badge, name, contact line, role and status chips.
-    page.drawRectangle({ x: left, y: bodyTop, width: tableWidth, height: cardHeaderH, color: headingBlue })
-    if (index % 2 === 1) page.drawRectangle({ x: left, y: cardBottom, width: tableWidth, height: height - cardHeaderH, color: zebra })
-    page.drawCircle({ x: left + 18, y: top - cardHeaderH / 2, size: 9.5, color: rgb(1, 1, 1), borderColor: gridColor, borderWidth: 0.6 })
-    const num = String(p.serial)
-    page.drawText(num, { x: left + 18 - bold.widthOfTextAtSize(num, 8.5) / 2, y: top - cardHeaderH / 2 - 3, size: 8.5, font: bold, color: brand })
-    let chipRight = right - 8
-    const st = status(p)
-    if (st) chipRight -= drawHeaderChip(st, ...(statusColors[st] ?? [band, ink]), chipRight, top - 4) + 5
-    if (available(p.role)) drawHeaderChip(p.role, rgb(1, 1, 1), brand, chipRight, top - 4)
-    const nameX = left + 36
-    if (available(p.Name)) page.drawText(safe(p.Name), { x: nameX, y: top - 15, size: 10.5, font: bold, color: ink, maxWidth: chipRight - nameX - 150 })
-    const contact = [p.Email, p.Phone].filter(available).join('  |  ')
-    if (contact) page.drawText(safe(contact), { x: nameX, y: top - 28, size: 8.2, font, color: soft })
-    // Frame, column dividers, body content.
-    page.drawRectangle({ x: left, y: cardBottom, width: tableWidth, height, borderColor: gridColor, borderWidth: 0.7 })
-    page.drawLine({ start: { x: left, y: bodyTop }, end: { x: right, y: bodyTop }, thickness: 1.2, color: rgb(0.07, 0.07, 0.07) })
-    ;[zone.details.x, zone.sig.x].forEach((x) => page.drawLine({ start: { x, y: bodyTop }, end: { x, y: cardBottom }, thickness: 0.5, color: gridColor }))
-    drawStack(record.timeItems, zone.time.x + padX, bodyTop - padY)
-    drawStack(record.detailItems, zone.details.x + padX, bodyTop - padY)
-    drawStack(record.sigItems, zone.sig.x + padX, bodyTop - padY)
-    y = cardBottom - cardGap
+
+    // Card frame + header
+    box(left, top, width, cardH, { r: 12, fill: AT.white, stroke: AT.line })
+    box(left, top, width, headerH, { r: 12, fill: AT.panel })
+    page.drawRectangle({ x: left + 0.6, y: top - headerH, width: width - 1.2, height: 12, color: AT.panel })
+    page.drawLine({ start: { x: left, y: top - headerH }, end: { x: right, y: top - headerH }, thickness: 0.6, color: AT.line })
+    page.drawCircle({ x: left + 26, y: top - headerH / 2, size: 14, color: p.Kind === 'sender' ? AT.blueDark : AT.blue })
+    const ini = initials(p.Name)
+    page.drawText(ini, { x: left + 26 - bold.widthOfTextAtSize(ini, 9) / 2, y: top - headerH / 2 - 3.2, size: 9, font: bold, color: AT.white })
+    let chipRight = right - 12
+    const st = statusOf(p)
+    if (st) chipRight -= pill(st, chipRight, top - 15, ...(statusColors[st] ?? [AT.text, AT.panel]), { align: 'right' }) + 6
+    chipRight -= pill(p.role, chipRight, top - 15, AT.blue, AT.white, { align: 'right', border: AT.blueLine }) + 6
+    text(p.Name || 'Participant', left + 48, top - 12, 10.5, bold, AT.ink, { maxWidth: chipRight - left - 56 })
+    const contact = [p.Email, p.Phone].filter(available).join('   |   ')
+    if (contact) text(contact, left + 48, top - 27, 7.8, sans, AT.muted, { maxWidth: chipRight - left - 56 })
+
+    // Column dividers
+    const bodyTop = top - headerH
+    ;[zones.details, zones.proof].forEach((x) =>
+      page.drawLine({ start: { x, y: bodyTop - 8 }, end: { x, y: top - cardH + 8 }, thickness: 0.5, color: AT.line }),
+    )
+
+    // Timeline
+    let ty = bodyTop - pad
+    steps.forEach(([label, when, color], i) => {
+      const cx = zones.time + pad + 5
+      if (i < steps.length - 1) page.drawLine({ start: { x: cx, y: ty - 6 }, end: { x: cx, y: ty - 34 }, thickness: 1, color: AT.line })
+      page.drawCircle({ x: cx, y: ty - 5, size: 4.2, color, borderColor: AT.white, borderWidth: 1.4 })
+      text(label, cx + 10, ty, 8.2, bold, AT.ink)
+      text(fullTimestamp(when), cx + 10, ty - 11, 7, sans, AT.muted, { maxWidth: timeW - pad * 2 - 14 })
+      ty -= 34
+    })
+    if (!steps.length) text(p.Kind === 'sender' ? 'Sent the contract' : 'No activity yet', zones.time + pad, ty, 7.8, sans, AT.muted)
+
+    // Details
+    let dy = bodyTop - pad
+    for (const d of details) {
+      text(d.label, zones.details + pad, dy, 7.4, bold, AT.muted)
+      d.lines.forEach((l, i) => text(l, zones.details + pad + kvLabelW, dy - i * 10.4, 8.2, sans, AT.ink))
+      dy -= d.h
+    }
+    if (!details.length) text('-', zones.details + pad, dy, 8, sans, AT.muted)
+
+    // Proof
+    let py = bodyTop - pad
+    for (const item of proof) {
+      item.draw(zones.proof + pad, py)
+      py -= item.h
+    }
+
+    y = top - cardH - 12
   }
 
-  // A card is never split across pages: if it does not fit, it moves whole to the next page.
-  for (const record of records) {
-    if (y - record.height < bottom) newPage()
-    drawCard(record)
+  // ---------- Activity history ----------
+  if (events.length) {
+    y -= 6
+    section('Activity history', 'Every recorded step, oldest first', 22 + 48)
+    const nameByOrder = new Map(signers.map((s) => [s.SignerOrder, s.Name]))
+    const cols = [
+      { key: 'time', label: 'Date & time (UTC)', w: 104 },
+      { key: 'event', label: 'Event', w: 82 },
+      { key: 'who', label: 'Participant', w: 92 },
+      { key: 'detail', label: 'Details', w: width - 104 - 82 - 92 - 76 },
+      { key: 'ip', label: 'IP address', w: 76 },
+    ]
+    const drawHead = () => {
+      box(left, y, width, 22, { r: 7, fill: AT.blueDark })
+      let x = left
+      cols.forEach((col) => {
+        text(col.label.toUpperCase(), x + 8, y - 8, 6.6, bold, AT.white, { characterSpacing: 0.4 })
+        x += col.w
+      })
+      y -= 22
+    }
+    drawHead()
+    events.forEach((e, i) => {
+      const cells = {
+        time: fullTimestamp(e.CreatedAt)?.replace(' UTC', '') ?? '-',
+        event: EVENT_LABELS[e.Event] ?? e.Event,
+        who: e.SignerOrder != null ? nameByOrder.get(e.SignerOrder) ?? '-' : 'System',
+        detail: e.Detail || '-',
+        ip: e.IpAddress || '-',
+      }
+      const wrapped = cols.map((col) => wrap(cells[col.key], col.key === 'event' ? bold : sans, 7.6, col.w - 14))
+      const rowH = Math.max(...wrapped.map((l) => l.length)) * 9.6 + 10
+      if (y - rowH < bottom) {
+        newPage()
+        drawHead()
+      }
+      if (i % 2 === 1) page.drawRectangle({ x: left, y: y - rowH, width, height: rowH, color: AT.panel })
+      let x = left
+      cols.forEach((col, ci) => {
+        wrapped[ci].forEach((line, li) => text(line, x + 8, y - 6 - li * 9.6, 7.6, col.key === 'event' ? bold : sans, col.key === 'event' ? AT.blueDark : AT.text))
+        x += col.w
+      })
+      y -= rowH
+      page.drawLine({ start: { x: left, y }, end: { x: right, y }, thickness: 0.4, color: AT.line })
+    })
+    y -= 14
   }
 
-  pages.forEach((pdfPage, index) => {
-    pdfPage.drawLine({ start: { x: left, y: 43 }, end: { x: right, y: 43 }, thickness: 0.55, color: rule })
-    const footer = `${config.auditTrail.subtitle || 'Jayam Solutions Ltd'} | Digitally generated Audit Trail | Document ${safe(c.Id)}`
-    pdfPage.drawText(footer, { x: left, y: 28, size: 7, font: sans, color: muted, maxWidth: 400 })
-    const pageNumber = `Page ${index + 1} of ${pages.length}`
-    pdfPage.drawText(pageNumber, { x: right - sans.widthOfTextAtSize(pageNumber, 7), y: 28, size: 7, font: sans, color: muted })
+  // ---------- Footer on every page ----------
+  pages.forEach((pg, index) => {
+    pg.drawLine({ start: { x: left, y: 44 }, end: { x: right, y: 44 }, thickness: 0.6, color: AT.line })
+    pg.drawRectangle({ x: left, y: 26, width: 7, height: 7, color: AT.blue })
+    const footer = `${config.auditTrail.subtitle || c.OrgName || 'Esign Builder'}  |  Digitally generated audit trail  |  Document ${safe(c.Id)}`
+    pg.drawText(safe(footer), { x: left + 12, y: 27, size: 7, font: sans, color: AT.muted, maxWidth: 420 })
+    const num = `Page ${index + 1} of ${pages.length}`
+    pg.drawText(num, { x: right - bold.widthOfTextAtSize(num, 7), y: 27, size: 7, font: bold, color: AT.text })
   })
   return Buffer.from(await pdf.save())
 }
